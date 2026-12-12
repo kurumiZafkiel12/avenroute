@@ -275,11 +275,10 @@ fn parse_proxy_provider(content: &str, filter: Option<&str>, strict: bool) -> io
     let mut proxies = Vec::with_capacity(raw_items.len());
     let mut skipped = Vec::new();
     for (index, item) in raw_items.into_iter().enumerate() {
-        let label = crate::config::item_label("proxy", index, &item);
-        match serde_yaml::from_value::<ProxyConfig>(item) {
+        match crate::config::parse_proxy_item(index, &item) {
             Ok(p) => proxies.push(p),
-            Err(_) if strict => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("malformed {label}"))),
-            Err(_) => skipped.push(label),
+            Err(label) if strict => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("malformed {label}"))),
+            Err(label) => skipped.push(label),
         }
     }
     if proxies.is_empty() {

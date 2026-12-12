@@ -641,6 +641,27 @@ pub(crate) fn item_label(kind: &str, idx: usize, item: &serde_yaml::Value) -> St
     label
 }
 
+pub(crate) fn parse_proxy_item(idx: usize, item: &serde_yaml::Value) -> Result<ProxyConfig, String> {
+    ProxyConfig::deserialize(item).map_err(|_| {
+        // Only emit schema field names, never serde errors (which may quote values).
+        let mut label = item_label("proxy", idx, item);
+        let mut sample: serde_yaml::Value = serde_yaml::from_str("{name: test, type: socks5}").unwrap();
+        let field = item.as_mapping().and_then(|map| {
+            for (key, value) in map {
+                let Some(field) = key.as_str() else { continue };
+                if !field.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { continue; }
+                sample[field] = value.clone();
+                if ProxyConfig::deserialize(&sample).is_err() {
+                    return Some(field);
+                }
+            }
+            ["name", "type"].into_iter().find(|key| item.get(*key).is_none())
+        });
+        if let Some(key) = field { label.push_str(&format!(": invalid field `{key}`")); }
+        label
+    })
+}
+
 fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
     if content.trim_start().starts_with('[') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "YAML root must be a mapping"));
@@ -729,11 +750,10 @@ fn parse_mihomo_yaml(content: &str) -> io::Result<AppConfig> {
 
     let mut proxies = Vec::new();
     for (idx, item) in yaml.proxies.into_iter().enumerate() {
-        let label = item_label("proxy", idx, &item);
-        match serde_yaml::from_value::<ProxyConfig>(item) {
+        match parse_proxy_item(idx, &item) {
             Ok(p) => proxies.push(p),
-            Err(_) if strict => return Err(strict_policy_error(format!("malformed {label}"))),
-            Err(_) => warnings.push(format!("skipped malformed {label}")),
+            Err(label) if strict => return Err(strict_policy_error(format!("malformed {label}"))),
+            Err(label) => warnings.push(format!("skipped malformed {label}")),
         }
     }
     let mut proxy_groups = Vec::new();
@@ -1231,6 +1251,12 @@ mod name_tests {
                 assert!(err.to_string().contains(reason), "{name}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn malformed_proxy_diagnostic_has_field_not_secrets() {
+        let item = serde_yaml::from_str("{name: broken-节点, type: ss, password: SECRET-PASSWORD-123, uuid: SECRET-UUID-456, server: 'https://example.invalid/sub', port: bad}").unwrap();
+        assert_eq!(parse_proxy_item(20, &item).unwrap_err(), "proxy #21 (\"broken-节点\"): invalid field `port`");
     }
 
     #[test]
