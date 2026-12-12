@@ -406,6 +406,7 @@ pub(crate) async fn validate_capture(
     cfg: &crate::config::AppConfig,
     providers: &std::collections::HashMap<String, Vec<crate::config::ProxyConfig>>,
     check_only: bool,
+    offline: bool,
 ) -> io::Result<Vec<String>> {
     let routes = windows_route_prefixes(active)?;
     let mut warnings = Vec::new();
@@ -472,6 +473,15 @@ pub(crate) async fn validate_capture(
             url.host_str().unwrap_or(server).trim_matches(['[', ']']).to_string()
         } else { server.clone() };
         hosts.insert((false, host));
+    }
+    if offline {
+        for (proxy, host) in hosts {
+            let source = if proxy { "代理服务器" } else { "DNS" };
+            let ip = host.parse::<std::net::IpAddr>().map_err(|_| io::Error::new(
+                io::ErrorKind::AddrNotAvailable, format!("offline: {source} {host} requires DNS resolution for TUN checks")))?;
+            for &route in &routes { check_range(route, ip.into(), source)?; }
+        }
+        return Ok(warnings);
     }
     use futures_util::{stream, StreamExt};
     async fn resolve((is_proxy, host): (bool, String)) -> (bool, String, Vec<std::net::SocketAddr>) {

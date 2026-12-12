@@ -63,9 +63,19 @@ fn static_bind_conflicts_respect_dynamic_ports_and_interfaces() {
     assert!(validate_listener_conflicts(&cfg).unwrap_err().to_string().contains("dns.listen"));
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--check") {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let result = runtime.block_on(cli(args));
+        // A timed-out blocking provider read or OS lookup must not extend the CLI deadline.
+        runtime.shutdown_background();
+        return result;
+    }
+    tokio::runtime::Runtime::new()?.block_on(cli(args))
+}
+
+async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     if args.as_slice() == ["--recover-tun"] || args.as_slice() == ["--recover-tun","--force"] {
         match tun::recover_windows(args.len()==2) {
@@ -74,38 +84,57 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    let check_only = args.first().is_some_and(|arg| arg == "--check");
-    let config_path: Option<PathBuf> = match args.as_slice() {
+    const USAGE: &str = "usage: avenroute [-f FILE | FILE | --check FILE [--offline] [--check-timeout SECS]]";
+    if matches!(args.as_slice(), [arg] if arg == "--version" || arg == "-v") {
+        println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if matches!(args.as_slice(), [arg] if arg == "--help" || arg == "-h") {
+        println!("{USAGE}\nSupports YAML, JSON and TOML. Default check timeout: 30 seconds. Omit FILE to run the example.");
+        return Ok(());
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
+    if args.iter().any(|a| a == "--check") {
+        let mut offline = false;
+        let mut check = false;
+        let mut timeout = None;
+        let mut path = None;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--check" if !check => check = true,
+                "--offline" if !offline => offline = true,
+                "--check-timeout" if timeout.is_none() => {
+                    let secs = args.next().and_then(|s| s.parse::<u32>().ok()).filter(|n| *n > 0)
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--check-timeout requires positive seconds"))?;
+                    timeout = Some(secs);
+                }
+                value if !value.starts_with('-') && path.is_none() => path = Some(PathBuf::from(value)),
+                _ => return Err(invalid().into()),
+            }
+        }
+        let config_path = path.ok_or_else(invalid)?;
+        let seconds = timeout.unwrap_or(30);
+        let limit = std::time::Duration::from_secs(seconds.into());
+        return tokio::time::timeout(limit, run(Some(config_path), true, offline)).await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("--check timed out after {seconds}s")))?;
+    }
+    let path = match args.as_slice() {
         [] => None,
-        [arg] if arg == "--version" || arg == "-v" => {
-            println!("AvenRoute {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        [arg] if arg == "--help" || arg == "-h" => {
-            println!(
-                "usage: avenroute [-f FILE | --check FILE | FILE]\n\
-                 Supports Mihomo/Clash YAML (.yaml/.yml) and legacy AvenRoute TOML (.toml).\n\
-                 Omit the config path to use the built-in example."
-            );
-            return Ok(());
-        }
-        [flag, path] if !path.starts_with('-') && matches!(flag.as_str(), "-f" | "--config" | "--check") => Some(PathBuf::from(path)),
-        [path] if !path.starts_with('-') => Some(PathBuf::from(path)),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "usage: avenroute [-f FILE | --check FILE | FILE]",
-            )
-            .into());
-        }
+        [flag, path] if !path.starts_with('-') && matches!(flag.as_str(), "-f" | "--config") => Some(path.into()),
+        [path] if !path.starts_with('-') => Some(path.into()),
+        _ => return Err(invalid().into()),
     };
+    run(path, false, false).await
+}
 
+async fn run(config_path: Option<PathBuf>, check_only: bool, offline: bool) -> Result<(), Box<dyn Error>> {
     let base_dir = config_path
         .as_deref()
         .and_then(|p| p.parent())
         .map(PathBuf::from);
     let source = match &config_path {
-        Some(path) => std::fs::read_to_string(path)?,
+        Some(path) => tokio::fs::read_to_string(path).await?,
         None => EXAMPLE.to_owned(),
     };
 
@@ -140,6 +169,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         base_dir.as_deref(),
         cfg.strict_routing,
         check_only,
+        offline,
     )
     .await?;
     let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
@@ -177,7 +207,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     #[cfg(windows)]
     let capture_warnings = if tun_enabled && cfg.tun.auto_route && !cfg.tun.route_addresses.is_empty() {
-        let warnings = tun::validate_capture(&cfg.tun, &cfg, &providers.proxy_sets, check_only).await?;
+        let warnings = tun::validate_capture(&cfg.tun, &cfg, &providers.proxy_sets, check_only, offline).await?;
         if !check_only { egress::enable()?; }
         for warning in &warnings {
             eprintln!("[warn] {warning}");

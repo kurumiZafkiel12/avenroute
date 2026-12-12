@@ -451,7 +451,7 @@ async fn reload_router_from_path(
     #[cfg(windows)]
     let cfg = if let Some(active) = &state.active_tun {
         let mut cfg = cfg;
-        let warnings = crate::tun::validate_capture(active, &cfg, &providers.proxy_sets, false).await?;
+        let warnings = crate::tun::validate_capture(active, &cfg, &providers.proxy_sets, false, false).await?;
         cfg.warnings.extend(warnings);
         cfg
     } else {

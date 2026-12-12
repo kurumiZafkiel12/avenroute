@@ -18,11 +18,12 @@ const MAX_PROVIDER_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct BlockingWork {
     permit: Option<Arc<OwnedSemaphorePermit>>,
     check_only: bool,
+    offline: bool,
 }
 
 impl BlockingWork {
     pub(crate) fn for_reload(permit: OwnedSemaphorePermit) -> Self {
-        Self { permit: Some(Arc::new(permit)), check_only: false }
+        Self { permit: Some(Arc::new(permit)), ..Self::default() }
     }
 
     pub(crate) async fn run<T: Send + 'static>(
@@ -120,8 +121,9 @@ pub async fn load_all_providers(
     base_dir: Option<&Path>,
     strict: bool,
     check_only: bool,
+    offline: bool,
 ) -> io::Result<LoadedProviders> {
-    load_all_with_work(proxy_providers, rule_providers, base_dir, strict, &BlockingWork { check_only, permit: None }).await
+    load_all_with_work(proxy_providers, rule_providers, base_dir, strict, &BlockingWork { check_only, offline, permit: None }).await
 }
 
 pub(crate) async fn load_all_with_work(
@@ -152,38 +154,63 @@ pub(crate) async fn load_all_with_work(
     let mut rule_sets = HashMap::new();
     let mut warnings = Vec::new();
 
-    for (name, cfg) in proxy_providers {
-        let filter=cfg.filter.clone();
-        let result=fetch_provider_content(&client,&cfg.provider_type,cfg.url.as_deref(),cfg.path.as_deref(),base_dir,work,move |bytes|{
-            parse_proxy_provider(text(bytes)?,filter.as_deref(),strict)
-        }).await;
-        match result {
-            Ok((proxies, skipped))=>{
-                warnings.extend(skipped.into_iter().map(|label|format!("proxy-provider `{name}`: skipped malformed {label}")));
-                proxy_sets.insert(name.clone(),proxies);
-            }
-            Err(err)=>warnings.push(format!("proxy-provider `{name}` load or parse error: {err}")),
-        }
-        if strict && let Some(warning)=warnings.first(){return Err(strict_policy_error(warning))}
+    use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
+    enum Batch {
+        Nodes(Vec<ProxyConfig>, Vec<String>),
+        Rules(Vec<RawRule>),
     }
-    for (name,cfg) in rule_providers {
-        let behavior=cfg.behavior.as_deref().unwrap_or("classical").to_ascii_lowercase();
-        let format=cfg.format.as_deref().map(str::to_ascii_lowercase);
-        let result=fetch_provider_content(&client,&cfg.provider_type,cfg.url.as_deref(),cfg.path.as_deref(),base_dir,work,move |bytes|{
-            if format.as_deref()==Some("mrs"){
-                return Ok(vec![RawRule::Mrs(Arc::new(crate::mrs::Set::read(bytes,&behavior)?))])
-            }
-            if !matches!(behavior.as_str(),"classical"|"domain"|"ipcidr") || !matches!(format.as_deref(),None|Some("yaml"|"text")){
-                return Err(io::Error::new(io::ErrorKind::InvalidInput,"unsupported behavior or format"))
-            }
-            if strict {parse_strict_rule_provider(text(bytes)?,&behavior,format.as_deref())}
-            else {Ok(parse_rule_provider(text(bytes)?,&behavior))}
-        }).await;
+    type Load<'a> = (&'static str, &'a str, io::Result<Batch>);
+    let mut jobs: Vec<BoxFuture<'_, Load<'_>>> = Vec::new();
+    let client = &client;
+    for (name, cfg) in proxy_providers {
+        jobs.push(async move {
+            let filter = cfg.filter.clone();
+            let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
+                cfg.path.as_deref(), base_dir, work, move |bytes| {
+                    let (nodes, skipped) = parse_proxy_provider(text(bytes)?, filter.as_deref(), strict)?;
+                    Ok(Batch::Nodes(nodes, skipped))
+                }).await;
+            ("proxy-provider", name.as_str(), result)
+        }.boxed());
+    }
+    for (name, cfg) in rule_providers {
+        jobs.push(async move {
+            let behavior = cfg.behavior.as_deref().unwrap_or("classical").to_ascii_lowercase();
+            let format = cfg.format.as_deref().map(str::to_ascii_lowercase);
+            let result = fetch_provider_content(client, &cfg.provider_type, cfg.url.as_deref(),
+                cfg.path.as_deref(), base_dir, work, move |bytes| {
+                    if format.as_deref() == Some("mrs") {
+                        let set = crate::mrs::Set::read(bytes, &behavior)?;
+                        return Ok(Batch::Rules(vec![RawRule::Mrs(Arc::new(set))]));
+                    }
+                    if !matches!(behavior.as_str(), "classical" | "domain" | "ipcidr")
+                        || !matches!(format.as_deref(), None | Some("yaml" | "text")) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported behavior or format"));
+                    }
+                    let rules = if strict { parse_strict_rule_provider(text(bytes)?, &behavior, format.as_deref())? }
+                        else { parse_rule_provider(text(bytes)?, &behavior) };
+                    Ok(Batch::Rules(rules))
+                }).await;
+            ("rule-provider", name.as_str(), result)
+        }.boxed());
+    }
+
+    // Check mode never writes caches. Keep runtime writes serialized, including
+    // when different providers intentionally share a cache path.
+    let mut results = stream::iter(jobs).buffered(if work.check_only { 4 } else { 1 });
+    while let Some((kind, name, result)) = results.next().await {
         match result {
-            Ok(rules)=>{rule_sets.insert(name.clone(),rules);}
-            Err(err)=>warnings.push(format!("rule-provider `{name}` load or parse error: {err}")),
+            Ok(Batch::Nodes(nodes, skipped)) => {
+                warnings.extend(skipped.into_iter().map(|label|
+                    format!("proxy-provider `{name}`: skipped malformed {label}")));
+                proxy_sets.insert(name.to_owned(), nodes);
+            }
+            Ok(Batch::Rules(rules)) => { rule_sets.insert(name.to_owned(), rules); }
+            Err(err) if work.offline => return Err(io::Error::new(err.kind(),
+                format!("offline: {kind} `{name}` requires a valid local file or cache ({err})"))),
+            Err(err) => warnings.push(format!("{kind} `{name}` load or parse error: {err}")),
         }
-        if strict && let Some(warning)=warnings.first(){return Err(strict_policy_error(warning))}
+        if strict && let Some(warning) = warnings.first() { return Err(strict_policy_error(warning)); }
     }
 
     Ok(LoadedProviders {
@@ -202,7 +229,9 @@ async fn fetch_provider_content<T:Send+'static>(
     work:&BlockingWork,parse:impl Fn(&[u8])->io::Result<T>+Send+'static
 )->io::Result<T>{
     let cache=path.map(|p|resolve_path(p,base));
-    let remote=if kind.eq_ignore_ascii_case("http"){
+    let remote=if work.offline && kind.eq_ignore_ascii_case("http") {
+        None
+    } else if kind.eq_ignore_ascii_case("http"){
         let url=url.ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"HTTP provider missing URL"))?;
         match client.get(url).send().await{
             Ok(resp) if resp.status().is_success()=>Some(read_provider_response(resp).await),
