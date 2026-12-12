@@ -1,4 +1,5 @@
 mod anytls;
+mod groups;
 pub mod direct;
 pub mod grpc;
 pub mod http;
@@ -148,7 +149,7 @@ impl OutboundManager {
         blocked_local_ports: Vec<u16>,
     ) -> Self {
         let mut entries: HashMap<String, OutboundEntry> = HashMap::new();
-        let mut warnings = Vec::new();
+        let mut warnings = groups::diagnostics(&groups);
 
         entries.insert("DIRECT".to_owned(), OutboundEntry::Direct);
         entries.insert("REJECT".to_owned(), OutboundEntry::Reject);
@@ -320,6 +321,7 @@ impl OutboundManager {
         let mut visited = HashSet::new();
         for _ in 0..MAX_GROUP_DEPTH {
             if !visited.insert(current.clone()) {
+                eprintln!("[warn] proxy-group `{name}` rejected: cycle at `{current}`");
                 return "REJECT".to_owned();
             }
             match self.lookup_entry(&current) {
@@ -345,6 +347,7 @@ impl OutboundManager {
                 _ => return current,
             }
         }
+        eprintln!("[warn] proxy-group `{name}` rejected: nesting exceeds {MAX_GROUP_DEPTH} levels including leaf");
         "REJECT".to_owned()
     }
 

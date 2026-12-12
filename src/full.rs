@@ -241,9 +241,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::clone(&dns),
         blocked_local_ports.clone(),
     ));
-    for warning in &outbounds.warnings {
-        eprintln!("[warn] {warning}");
-    }
 
     let router = Arc::new(Router::new(
         cfg.rules,
@@ -255,7 +252,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         geoip,
         cfg.strict_routing, sites,
     )?);
-    for warning in &router.warnings {
+    for warning in outbounds.warnings.iter().chain(&router.warnings) {
         eprintln!("[warn] {warning}");
     }
 
