@@ -2,6 +2,13 @@
 
 普通代理模式可直接运行，Wintun 模式需要 Windows 管理员权限。便携包随附 Wintun 0.14.1 的 amd64 DLL 和许可文本 `WINTUN-LICENSE.txt`。驱动与内核须放在同一目录。CI 从官方 ZIP 提取驱动并分别固定 ZIP 和 DLL 的 SHA-256，缺件或不匹配即停止打包。
 
+## 预检与重载
+
+`AvenRoute.exe --check config.yaml` 默认总超时 30 秒，可传 `--check-timeout 5`。
+`--offline` 只读本地文件和已有缓存。需要 DNS 才能确定是否与捕获网段冲突时，离线检查会失败。
+`GET /configs` 的 `tun.enabled` 和 `tun.route-address` 表示运行配置。重载不重建适配器，
+调整 TUN 或监听地址后应查看 `warnings` 并重启。动态 GEOIP、GEOSITE 规则仍需在隔离环境验证。
+
 ## 普通代理
 
 完整解压，然后在 PowerShell 中运行：

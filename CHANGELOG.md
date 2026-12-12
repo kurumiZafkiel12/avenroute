@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.1 (candidate)
+
+### Breaking changes
+
+- In one profile, keep the first definition and warn on collisions. Inline nodes
+  win, followed by providers in lexical order and then groups. Strict mode rejects
+  duplicates. Rename conflicting entries to use both. Separate profiles stay isolated.
+- Reject empty names, surrounding whitespace and commas. Report group cycles and
+  lookup depth exhaustion before traffic reaches them.
+
+### Security fixes
+
+- Prevent custom nodes and groups from overriding the built-in DIRECT, REJECT or
+  PASS targets. 0.1.9 allowed a node called DIRECT to divert direct traffic.
+- Keep Fake-IP addresses for 300 seconds after last use while advertising a 60-second TTL.
+- Report malformed node fields without printing credentials or subscription URLs.
+
+### Diagnostics and distribution
+
+- Check providers concurrently, default to a 30-second deadline, support
+  `--check-timeout SECS` and `--offline`, and detect static listener conflicts.
+- Report active TUN settings, restart-only changes and strict-mode downgrades on reload.
+- Surface gRPC trailers, HTTP rejection and early VLESS EOF without delaying the first frame.
+- Bundle verified Wintun 0.14.1 amd64 and its license. Increase full TCP upload buffering
+  from 8 to 16 KiB at a cost of 8 KiB per tunnel.
+
 ## 0.2.0 (candidate)
 
 - Send gRPC request DATA before waiting for response headers to interoperate with deferred-response servers.

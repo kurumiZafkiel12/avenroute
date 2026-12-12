@@ -24,24 +24,46 @@ rules:
 
 ### Validate before startup (full build)
 
-`AvenRoute --check config.yaml` loads providers, validates policy and compiles routes.
-It may fetch HTTP providers and resolve hostnames. It does not bind listeners, change
-OS routes or open Wintun. Exit status 0 can include warnings. Check stderr and the
-warning count. This does not prove ports are free or upstreams reachable.
+```sh
+AvenRoute --check config.yaml
+AvenRoute --check config.yaml --check-timeout 5
+AvenRoute --check config.yaml --offline
+```
 
-Supply an explicit inbound (for example `mixed-port: 7890`), an enabled DNS listener
-or TUN. Empty files no longer implicitly open port 7890. Proxy and group names must
-be unique, including nodes from providers. Missing outbound references warn by
-default and fail with `strict-routing: true`. Strict mode also rejects unmatched
-traffic. Keep an explicit final `MATCH` rule when migrating.
+The full build compiles policy and checks for overlapping listeners without binding
+ports, opening Wintun or changing system routes. Exit 0 can include warnings. This
+does not confirm OS port availability or upstream reachability. Provide an inbound,
+an enabled DNS listener or TUN. Empty files no longer open port 7890 by default.
 
-Windows validates proxy and DNS endpoints against active capture routes at startup
-and policy reload. Unresolved endpoints block capture. Check `GET /configs` for
-dynamic GEOIP/GEOSITE warnings. Reload does not change the active adapter.
+Checks may fetch up to four providers concurrently and resolve TUN hosts. The
+overall timeout defaults to 30 seconds. Use positive whole seconds to override it.
+An individual download can time out after 15 seconds and fall back to cache or
+a warning in compatibility mode. Checks do not update caches. With `--offline`,
+only local files and existing HTTP provider caches at `path` are read. Missing
+provider files and TUN endpoints requiring DNS fail the check. Neither check flag
+changes normal startup. OpenWrt has its own local-only validation command.
 
-Fake-IP addresses stay reserved for at least 60 seconds after last use. When full,
-the pool reuses the oldest idle lease. If all leases are active, new names get
-SERVFAIL until a lease expires. For high churn choose `fake-ip-range: 198.18.0.0/15`.
+### Breaking changes and migration from 0.1.9
+
+Names are scoped to one loaded configuration. Independent subscriptions can reuse
+names. Inside one configuration the first definition wins, with inline nodes
+first, then providers sorted by name, then groups. Duplicates produce a warning.
+If two nodes must both remain selectable, rename one and update its references.
+With `strict-routing: true` duplicates, dangling references and invalid group paths
+are errors. Strict mode also rejects unmatched traffic. Use an explicit `MATCH`
+rule for the desired fallback.
+
+**Security fix.** A node named `DIRECT` could silently replace the built-in
+direct route in 0.1.9. All modes reject `DIRECT`, `REJECT` and `PASS` as custom
+names regardless of case. Empty names, outer whitespace and commas are invalid.
+
+On reload, a 204 acknowledges the policy swap. Check `GET /configs` for warnings
+and the running TUN state. Restart for listener, adapter and capture route changes.
+Changing the Fake-IP range or mode requires a restart and rejects the reload.
+The DNS TTL remains 60 seconds. A full pool only recycles the least recently used
+address after 300 seconds of inactivity. New names get SERVFAIL while all leases
+are active. Client caches lasting beyond that grace period can still be stale.
+For higher capacity configure `fake-ip-range: 198.18.0.0/15`.
 
 ### Mihomo YAML (recommended)
 
