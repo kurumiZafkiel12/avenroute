@@ -61,9 +61,12 @@ pub async fn wrap_grpc(
             response = response_fut => response,
         };
         let result = match result {
-            Ok(r) if r.status().is_success() => check_status(r.headers()).map(|_| r.into_body()),
-            Ok(r) => Err(io::Error::new(io::ErrorKind::ConnectionRefused,
-                format!("gRPC upstream returned HTTP {}", r.status()))),
+            Ok(r) if r.status() == http::StatusCode::OK => check_status(r.headers()).map(|_| r.into_body()),
+            Ok(r) => {
+                let reason = format!("gRPC upstream rejected: HTTP {}", r.status());
+                eprintln!("[warn] {reason}");
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason))
+            }
             Err(e) => Err(io::Error::other(format!("gRPC response error: {e}"))),
         };
         let _ = tx.send(result);
@@ -406,6 +409,13 @@ mod tests {
         let err = response_result(200, Some("16")).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("gRPC upstream status 16: unauthenticated test message"));
+    }
+
+    #[tokio::test]
+    async fn http_rejection_reaches_first_read() {
+        let err = response_result(404, None).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(err.to_string().contains("gRPC upstream rejected: HTTP 404"));
     }
 
     #[test]

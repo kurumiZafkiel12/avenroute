@@ -127,6 +127,9 @@ if __name__ == "__main__":
                     auth = exercise(Path(tmp), tls, "auth")
                     assert "unauthenticated" in auth and "a" + UUID[1:] not in auth, auth
                     print("PASS credential diagnostic", auth.splitlines()[0])
+                    service = exercise(Path(tmp), tls, "service")
+                    assert "gRPC upstream rejected: HTTP 404" in service, service
+                    print("PASS service diagnostic", service.splitlines()[0])
                 print("PASS VLESS gRPC TLS=%s bidirectional" % tls)
             except Exception as error:
                 failures.append(tls)
