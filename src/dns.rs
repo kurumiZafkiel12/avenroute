@@ -216,7 +216,7 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-fn listener_addr(config: &DnsConfig) -> io::Result<Option<SocketAddr>> {
+pub(crate) fn listener_addr(config: &DnsConfig) -> io::Result<Option<SocketAddr>> {
     let Some(value) = config.listen.as_deref().filter(|_| config.enable) else {
         return Ok(None);
     };
@@ -413,17 +413,13 @@ impl DnsResolver {
     ) -> io::Result<Self> {
         self.validate_reload(config)?;
         let mut next = Self::with_domain_sets(config, rule_sets, base);
+        next.listen = self.listen;
         next.fake_ip.clone_from(&self.fake_ip);
         Ok(next)
     }
 
     pub(crate) fn validate_reload(&self, config: &DnsConfig) -> io::Result<()> {
         validate_config(config)?;
-        if self.listen != listener_addr(config)? {
-            return Err(invalid_input(
-                "changing the bound DNS listener requires a restart",
-            ));
-        }
         // A resolver without a socket listener can still answer TUN DNS queries.
         // Old router snapshots may issue mappings even after a reload starts.
         if self.fake_range != fake_range(config)? {

@@ -37,11 +37,36 @@ pub struct ApiState {
     pub source_format: RwLock<String>,
     pub warnings: RwLock<Vec<String>>,
     pub blocked_local_ports: Vec<u16>,
-    #[cfg(windows)]
+    pub listeners: [Option<SocketAddr>; 6],
     pub active_tun: Option<crate::config::TunConfig>,
 }
 
 impl ApiState {
+    fn warn_restart_changes(&self, cfg: &mut AppConfig) -> io::Result<()> {
+        let requested = [cfg.mixed, cfg.socks5, cfg.http_connect, cfg.redir,
+            cfg.external_controller, crate::dns::listener_addr(&cfg.dns)?];
+        let labels = ["mixed-port", "socks-port", "port", "redir-port", "external-controller", "dns.listen"];
+        for ((label, running), wanted) in labels.into_iter().zip(self.listeners).zip(requested) {
+            if running == wanted || matches!((running, wanted),
+                (Some(a), Some(b)) if b.port() == 0 && a.ip() == b.ip()) { continue; }
+            let show = |a: Option<SocketAddr>| a.map(|s| s.to_string()).unwrap_or_else(|| "off".into());
+            cfg.warnings.push(format!("{label} change requires a restart (running {}, requested {})",
+                show(running), show(wanted)));
+        }
+        if cfg.tun.enable != self.active_tun.is_some() {
+            cfg.warnings.push("tun.enable is ignored on reload; restart required".into());
+        }
+        if let Some(active) = &self.active_tun
+            && (active.route_addresses != cfg.tun.route_addresses || active.auto_route != cfg.tun.auto_route) {
+            cfg.warnings.push("tun.route-address or auto-route changed; restart required".into());
+        }
+        // Apply DNS policy to the running socket. Check self-forwarding against its actual port.
+        if cfg.dns.enable {
+            cfg.dns.listen = self.listeners[5].map(|addr| addr.to_string());
+        }
+        Ok(())
+    }
+
     pub fn current_router(&self) -> Arc<Router> {
         self.router.read().unwrap().clone()
     }
@@ -232,6 +257,12 @@ async fn handle_client(
                         "source-format": fmt,
                         "strict-routing": router.strict_routing(),
                         "warnings": warns,
+                        "tun": {
+                            "enabled": state.active_tun.is_some(),
+                            "route-address": state.active_tun.as_ref()
+                                .filter(|tun| tun.auto_route)
+                                .map(|tun| tun.route_addresses.as_slice()).unwrap_or_default(),
+                        },
                     }),
                 )
                 .await
@@ -275,6 +306,7 @@ async fn handle_client(
                         if let Ok(mut f) = state.source_format.write() {
                             *f = fmt;
                         }
+                        for warning in &warns { eprintln!("[warn] {warning}"); }
                         if let Ok(mut w) = state.warnings.write() {
                             *w = warns;
                         }
@@ -394,13 +426,13 @@ async fn reload_router_from_path(
     current: Arc<Router>,
     work: &BlockingWork,
 ) -> io::Result<(Arc<Router>, String, Vec<String>)> {
-    let previous = Arc::clone(&current);
     let (mut cfg, path) = work.run(move || {
         let source = read_bounded_text(&path, MAX_CONFIG_BYTES)?;
         let cfg = crate::config::load_config(Some(&path), &source)?;
-        previous.outbounds().dns().validate_reload(&cfg.dns)?;
         Ok((cfg, path))
     }).await?;
+    state.warn_restart_changes(&mut cfg)?;
+    current.outbounds().dns().validate_reload(&cfg.dns)?;
     let base_dir = path.parent();
     let mut providers = crate::provider::load_all_with_work(
         &cfg.proxy_providers,
@@ -728,7 +760,7 @@ mod tests {
             source_format: RwLock::new(String::new()),
             warnings: RwLock::new(vec![]),
             blocked_local_ports: vec![],
-            #[cfg(windows)]
+            listeners: [None; 6],
             active_tun: None,
         })
     }
@@ -752,6 +784,30 @@ mod tests {
     fn reload_request(path: &Path) -> String {
         let body = json!({"path": path}).to_string();
         format!("PUT /configs HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn reload_warns_on_all_listener_changes() {
+        let state = test_state();
+        let mut cfg = crate::config::load_config(Some(Path::new("test.yaml")),
+            "mixed-port: 18999\nsocks-port: 2\nport: 3\nexternal-controller: 127.0.0.1:4\ndns: {enable: true, listen: '127.0.0.1:5'}").unwrap();
+        cfg.redir = Some("127.0.0.1:6".parse().unwrap());
+        state.warn_restart_changes(&mut cfg).unwrap();
+        for field in ["mixed-port", "socks-port", "port", "redir-port", "external-controller", "dns.listen"] {
+            assert!(cfg.warnings.iter().any(|w| w.starts_with(&format!("{field} change requires a restart"))));
+        }
+    }
+
+    #[test]
+    fn reload_warns_on_tun_and_route_changes() {
+        let mut state = test_state();
+        let mut cfg = crate::config::load_config(Some(Path::new("test.yaml")), "tun: {enable: true}").unwrap();
+        state.warn_restart_changes(&mut cfg).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("tun.enable") && w.contains("restart required")));
+        Arc::get_mut(&mut state).unwrap().active_tun = Some(serde_yaml::from_str(
+            "auto-route: true\nroute-address: [203.0.113.0/24]").unwrap());
+        state.warn_restart_changes(&mut cfg).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("tun.route-address")));
     }
 
     #[tokio::test]

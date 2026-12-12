@@ -270,6 +270,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::clone(&health_check_reload),
     ));
 
+    let addr = |l: &Option<TcpListener>| l.as_ref().map(TcpListener::local_addr).transpose();
+    let listeners = [addr(&mixed_listener)?, addr(&socks_listener)?, addr(&http_listener)?,
+        addr(&redir_listener)?, addr(&api_listener)?, dns_listener.as_ref().map(DnsListener::local_addr).transpose()?];
     let mut servers = JoinSet::new();
     #[cfg(windows)]
     if let Some(tun) = prepared_tun {
@@ -324,7 +327,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             http_port,
             source_format: RwLock::new(cfg.source_format),
             warnings: RwLock::new(all_warnings),
-            #[cfg(windows)]
+            listeners,
             active_tun: tun_enabled.then_some(cfg.tun),
             blocked_local_ports,
         });

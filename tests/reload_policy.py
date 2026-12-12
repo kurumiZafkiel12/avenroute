@@ -75,6 +75,14 @@ def run(exe, root):
                     client.sendall(b"ok")
                     assert peer.makefile("rb").read(2) == b"ok"
         print("PASS profiles b/a/b isolated, duplicate a wins, reload 204/400 + old route forwards")
+        request(content=base + "tun: {enable: true}\n", status=204)
+        assert request()["tun"] == {"enabled": False, "route-address": []}
+        assert any("restart required" in w for w in request()["warnings"])
+        requested = 18999 if mixed != 18999 else 19000
+        request(content=base.replace("mixed-port: 0", f"mixed-port: {requested}"), status=204)
+        assert request()["mixed-port"] == mixed
+        assert any("mixed-port change requires a restart" in w for w in request()["warnings"])
+        print("PASS tun + mixed-port restart warnings with unchanged runtime")
     finally:
         proc.terminate()
         proc.wait(timeout=5)

@@ -446,9 +446,13 @@ rules: ['DOMAIN,through.test,DIRECT', 'MATCH,REJECT']
         assert st == 204
         socks_request(mixed, echo.server_address[1], str(fake), 0, b"fake-ip-after-reload")
         cfg.write_text(source.replace("listen: 127.0.0.1:0", "listen: 127.0.0.1:53"))
+        assert api_call(api_url, "/configs", method="PUT", body={"path": str(cfg)})[0] == 204
+        assert any("dns.listen change requires a restart" in w for w in api_call(api_url, "/configs")[1]["warnings"])
+        socks_request(mixed, echo.server_address[1], str(fake), 0, b"still-active")
+        cfg.write_text(source.replace("198.18.2.0/24", "198.18.3.0/24"))
         try:
             api_call(api_url, "/configs", method="PUT", body={"path": str(cfg)})
-            raise AssertionError("reload unexpectedly changed the bound DNS listener")
+            raise AssertionError("reload unexpectedly changed the active Fake-IP range")
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
         print("PASS [DNS]: UDP/TCP, forwarding, Fake-IP routing and reload")
