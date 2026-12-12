@@ -50,6 +50,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release
       - run: python tests/config_check.py target/release/AvenRoute.exe
+      - run: python tests/reload_policy.py target/release/AvenRoute.exe
       - run: python tests/smoke.py target/release/AvenRoute.exe
       - run: python tests/windows_tun_startup.py target/release/AvenRoute.exe
       - name: Package verified executable
@@ -64,7 +65,8 @@ jobs:
           if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -ne "v$version") { throw 'Version does not match tag' }
           New-Item -ItemType Directory -Force artifacts | Out-Null
           $archive = "AvenRoute-$version-windows-x86_64.zip"
-          Compress-Archive -Path target/release/AvenRoute.exe,README.md,CHANGELOG.md,avenroute.example.yaml,avenroute.example.toml -DestinationPath "artifacts/$archive"
+          python scripts/package_windows.py "artifacts/$archive"
+          if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
           $sha = (Get-FileHash -Algorithm SHA256 "artifacts/$archive").Hash.ToLowerInvariant()
           "$sha  $archive" | Set-Content -Encoding ascii artifacts/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4

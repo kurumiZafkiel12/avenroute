@@ -1,6 +1,6 @@
 # AvenRoute Windows x64 TUN
 
-本候选版基于 Hermes 的 `fix/linux-tun` 分支。普通代理模式可直接运行，Wintun 模式需要 Windows 管理员权限。便携包随附 Wintun 0.14.1 的 amd64 DLL 和许可文本。
+普通代理模式可直接运行，Wintun 模式需要 Windows 管理员权限。便携包随附 Wintun 0.14.1 的 amd64 DLL 和许可文本 `WINTUN-LICENSE.txt`。驱动与内核须放在同一目录。CI 从官方 ZIP 提取驱动并分别固定 ZIP 和 DLL 的 SHA-256，缺件或不匹配即停止打包。
 
 ## 普通代理
 
@@ -19,7 +19,7 @@
          mtu: 1500
          auto-route: false
 
-3. 进程输出 `TUN <设备名>` 表示已打开 Wintun 会话。捕获路由需要由外部管理。配置路由时需让内核自身的出站、DNS 和健康检查保持走物理出口。
+3. 进程输出 `TUN <设备名>` 表示已打开 Wintun 会话。以上示例未启用自动路由。若需内核管理路由，请配置 `auto-route: true` 和显式 `route-address`，并检查 `TUN-ROUTES` 行。配置路由时需让内核自身的出站、DNS 和健康检查保持走物理出口。
 4. 先用单个测试目的地址确认包能通，再扩大捕获范围。可选 `dns-hijack: ["any:53", "tcp://any:53"]` 作用于已经进入 TUN 的流量。
 5. 在前台按 Ctrl+C 停止。由外部配置的路由也应由同一工具清理。
 
