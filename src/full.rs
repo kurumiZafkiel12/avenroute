@@ -30,6 +30,39 @@ use route::Router;
 
 const EXAMPLE: &str = include_str!("../avenroute.example.toml");
 
+fn validate_listener_conflicts(cfg: &config::AppConfig) -> io::Result<()> {
+    let endpoints = [("mixed-port", cfg.mixed), ("socks-port", cfg.socks5),
+        ("port", cfg.http_connect), ("redir-port", cfg.redir),
+        ("external-controller", cfg.external_controller), ("dns.listen", dns::listener_addr(&cfg.dns)?)];
+    for (i, &(label, addr)) in endpoints.iter().enumerate() {
+        let Some(addr) = addr.filter(|s| s.port() != 0) else { continue };
+        for &(other, candidate) in &endpoints[..i] {
+            let Some(candidate) = candidate.filter(|s| s.port() == addr.port()) else { continue };
+            let a = addr.ip().to_canonical();
+            let b = candidate.ip().to_canonical();
+            if a == b || (a.is_ipv4() == b.is_ipv4() && (a.is_unspecified() || b.is_unspecified())) {
+                return Err(io::Error::new(io::ErrorKind::AddrInUse,
+                    format!("listener conflict: {label} and {other} overlap on port {}", addr.port())));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn static_bind_conflicts_respect_dynamic_ports_and_interfaces() {
+    let mut cfg = config::load_config(Some(std::path::Path::new("cfg.yaml")),
+        "mixed-port: 0\nsocks-port: 0\nport: 8080\nexternal-controller: 127.0.0.2:8080").unwrap();
+    assert!(validate_listener_conflicts(&cfg).is_ok());
+    cfg.redir = Some("0.0.0.0:8080".parse().unwrap());
+    assert!(validate_listener_conflicts(&cfg).unwrap_err().to_string().contains("redir-port"));
+    cfg.redir = None;
+    cfg.dns.enable = true;
+    cfg.dns.listen = Some("127.0.0.1:8080".into());
+    assert!(validate_listener_conflicts(&cfg).unwrap_err().to_string().contains("dns.listen"));
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -91,6 +124,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             "no inbound configured: specify mixed-port, socks-port, port, redir-port, DNS or TUN").into());
     }
+    validate_listener_conflicts(&cfg)?;
     for warning in &cfg.warnings {
         eprintln!("[warn] {warning}");
     }
