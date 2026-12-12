@@ -28,7 +28,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 const CACHE_TTL: Duration = Duration::from_secs(120);
 
 const FAKE_TTL: u32 = 60;
-const FAKE_LEASE: Duration = Duration::from_secs(FAKE_TTL as u64);
+const FAKE_LEASE: Duration = Duration::from_secs(5 * FAKE_TTL as u64);
 const MAX_PACKET: usize = u16::MAX as usize;
 
 enum Upstream {
@@ -169,7 +169,7 @@ impl FakeIpPool {
         } else {
             let &(last, ip) = self.leases.first()?;
             // Reusing an unexpired address can route a cached connection to
-            // another domain. Only evict after a full TTL of inactivity.
+            // another domain. Only evict after five TTLs of inactivity.
             if now.duration_since(last) < FAKE_LEASE {
                 if self.last_warning.is_none_or(|t| now.duration_since(t) >= FAKE_LEASE) {
                     self.last_warning = Some(now);
@@ -1399,6 +1399,21 @@ nameserver-policy:
         response[0] ^= 1;
         response[13] = b'x';
         assert!(parse_dns_response(&response, &a).is_err());
+    }
+
+    #[test]
+    fn fake_lease_has_four_ttls_of_grace() {
+        let mut pool = FakeIpPool::new("198.18.0.0/30".parse().unwrap());
+        let start = Instant::now();
+        let ip = pool.assign_at("a.test", start).unwrap();
+        assert_eq!(FAKE_TTL, 60);
+        for ms in [60_000, 61_500, 299_000, 299_999] {
+            assert_eq!(pool.assign_at("b.test", start + Duration::from_millis(ms)), None);
+            assert_eq!(pool.domain_to_ip["a.test"], ip);
+        }
+        assert_eq!(pool.assign_at("b.test", start + Duration::from_secs(300)), Some(ip));
+        assert!(!pool.domain_to_ip.contains_key("a.test"));
+        assert_eq!(&*pool.ip_to_domain[&ip].0, "b.test");
     }
 
     #[test]

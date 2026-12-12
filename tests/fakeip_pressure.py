@@ -1,4 +1,4 @@
-"""Exercise real UDP responses, capacity and expiry. Takes at least one DNS TTL."""
+"""Exercise real UDP responses, capacity and expiry. Takes five DNS TTLs (300 seconds) plus one second of margin."""
 from contextlib import contextmanager
 from pathlib import Path
 import socket
@@ -45,11 +45,15 @@ with resolver(16) as small:
     assert small(0) == addresses[0]
     for i in range(65533, 65536):
         small(i, expected=2)
-    deadline = time.monotonic() + 61
+    started = time.monotonic()
+    deadline = started + 301
     print("PASS /16 65533 unique, 3 SERVFAIL, active leases retained")
     with resolver(15) as large:
         assert len({large(i) for i in range(70000)}) == 70000
         print("PASS /15 70000 unique")
+    time.sleep(max(0, started + 61.5 - time.monotonic()))
+    small(65536, expected=2)
+    print("PASS /16 still protected after 61.5s")
     time.sleep(max(0, deadline - time.monotonic()))
     assert small(65536) == addresses[1] and small(0) == addresses[0]
-    print("PASS /16 recovered after TTL, oldest idle lease reused, hot lease retained")
+    print("PASS /16 recovered after 300s lease, oldest idle lease reused, hot lease retained")
