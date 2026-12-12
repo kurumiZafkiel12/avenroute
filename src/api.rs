@@ -432,6 +432,9 @@ async fn reload_router_from_path(
         Ok((cfg, path))
     }).await?;
     state.warn_restart_changes(&mut cfg)?;
+    if current.strict_routing() && !cfg.strict_routing {
+        cfg.warnings.push("strict-routing downgraded true -> false".into());
+    }
     current.outbounds().dns().validate_reload(&cfg.dns)?;
     let base_dir = path.parent();
     let mut providers = crate::provider::load_all_with_work(

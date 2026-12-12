@@ -83,6 +83,14 @@ def run(exe, root):
         assert request()["mixed-port"] == mixed
         assert any("mixed-port change requires a restart" in w for w in request()["warnings"])
         print("PASS tun + mixed-port restart warnings with unchanged runtime")
+        request(content=base + "strict-routing: true\nrules: ['MATCH,DIRECT']", status=204)
+        assert request()["strict-routing"] is True
+        request(content=base, status=204)
+        assert request()["strict-routing"] is False
+        assert "strict-routing downgraded true -> false" in request()["warnings"]
+        request(content=base, status=204)
+        assert not request()["warnings"]
+        print("PASS strict downgrade warning only on transition")
     finally:
         proc.terminate()
         proc.wait(timeout=5)
