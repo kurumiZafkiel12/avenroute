@@ -124,14 +124,14 @@ impl ConnectionTracker {
     }
 }
 
-// Most streams are downstream-heavy. Keep the upload buffer small for
-// long-lived idle tunnels. See examples/relay_profile.rs for the call counts.
+// Keep upload below the 32 KiB download buffer to bound idle tunnel memory.
+// See tests/relay_upload.py for the 1,000-connection and throughput comparison.
 async fn relay<A, B>(client: &mut A, upstream: &mut B) -> io::Result<(u64, u64)>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    copy_bidirectional_with_sizes(client, upstream, 8 * 1024, 32 * 1024).await
+    copy_bidirectional_with_sizes(client, upstream, 16 * 1024, 32 * 1024).await
 }
 
 pub async fn handle(
