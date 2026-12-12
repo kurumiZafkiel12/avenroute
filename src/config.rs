@@ -801,28 +801,65 @@ pub(crate) fn strict_policy_error(message: impl std::fmt::Display) -> io::Error 
 
 impl AppConfig {
     pub(crate) fn validate_policy_outbounds(
-        &self,
-        proxy_sets: &HashMap<String, Vec<ProxyConfig>>,
+        &mut self,
+        proxy_sets: &mut HashMap<String, Vec<ProxyConfig>>,
     ) -> io::Result<Vec<String>> {
         let mut warnings = Vec::new();
+        let mut names = HashMap::<String, String>::new();
+        let mut register = |name: &str, source: &str| -> io::Result<bool> {
+            let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{message} in {source}"));
+            if name.trim().is_empty() { return Err(invalid("empty outbound name")); }
+            if name.trim() != name { return Err(invalid("outbound name has leading or trailing whitespace")); }
+            if name.contains(',') { return Err(invalid("outbound name contains a comma")); }
+            if ["DIRECT", "REJECT", "PASS"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+                return Err(invalid(&format!("reserved outbound name `{name}`")));
+            }
+            if let Some(first) = names.get(name) {
+                let msg = format!("duplicate outbound name `{name}` in {source}; kept the definition from {first}");
+                if self.strict_routing { return Err(strict_policy_error(msg)); }
+                warnings.push(msg);
+                return Ok(false);
+            }
+            names.insert(name.to_owned(), source.to_owned());
+            Ok(true)
+        };
+
+        // Preserve provider membership by name even when a definition loses a collision.
+        for group in &mut self.proxy_groups {
+            let mut seen: HashSet<_> = group.proxies.iter().cloned().collect();
+            group.use_providers.retain(|key| {
+                let Some(nodes) = proxy_sets.get(key) else { return true };
+                for node in nodes {
+                    if seen.insert(node.name.clone()) { group.proxies.push(node.name.clone()); }
+                }
+                false
+            });
+        }
+        let mut proxies = Vec::new();
+        for (i, node) in self.proxies.drain(..).enumerate() {
+            if register(&node.name, &format!("inline proxy #{}", i + 1))? { proxies.push(node); }
+        }
+        let ordered: BTreeMap<_, _> = std::mem::take(proxy_sets).into_iter().collect();
+        for (key, nodes) in ordered {
+            let source = format!("proxy-provider `{key}`");
+            for node in nodes {
+                if register(&node.name, &source)? { proxies.push(node); }
+            }
+        }
+        self.proxies = proxies;
+        let mut groups = Vec::new();
+        for (i, group) in self.proxy_groups.drain(..).enumerate() {
+            if register(&group.name, &format!("proxy-group #{}", i + 1))? { groups.push(group); }
+        }
+        self.proxy_groups = groups;
         let mut missing = |message: String| -> io::Result<()> {
             if self.strict_routing { return Err(strict_policy_error(message)); }
             warnings.push(message);
             Ok(())
         };
-        let mut names = HashSet::from(["DIRECT", "REJECT", "PASS"]);
-        for name in self.proxies.iter().chain(proxy_sets.values().flatten()).map(|p| p.name.as_str())
-            .chain(self.proxy_groups.iter().map(|g| g.name.as_str()))
-        {
-            if name.trim().is_empty() || name.trim() != name || name.contains(',')
-                || ["DIRECT", "REJECT", "PASS"].iter().any(|builtin| name.eq_ignore_ascii_case(builtin))
-                || !names.insert(name)
-            {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid, reserved, or duplicate outbound name `{name}`")));
-            }
-        }
-        let known = |name: &str| names.contains(name) || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
-        for proxy in self.proxies.iter().chain(proxy_sets.values().flatten()) {
+        let known = |name: &str| names.contains_key(name) || name == "PASS"
+            || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
+        for proxy in &self.proxies {
             if self.strict_routing && (proxy.server.trim().is_empty() || proxy.port == 0) {
                 return Err(strict_policy_error(format!("proxy `{}` requires a server and nonzero port", proxy.name)));
             }
@@ -1177,6 +1214,39 @@ fn parse_singbox_json(content: &str) -> io::Result<AppConfig> {
         default_target,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn outbound_names_are_protected_in_both_modes() {
+        for strict in [false, true] {
+            for (name, reason) in [("", "empty"), (" HK ", "whitespace"), ("HK,01", "comma"),
+                ("direct", "reserved"), ("ReJeCt", "reserved"), ("PASS", "reserved")] {
+                let mut cfg = parse_mihomo_yaml(&format!(
+                    "strict-routing: {strict}\nproxies: [{{name: '{name}', type: socks5}}]")).unwrap();
+                let err = cfg.validate_policy_outbounds(&mut HashMap::new()).unwrap_err();
+                assert!(err.to_string().contains(reason), "{name}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic_provider_precedence() {
+        for _ in 0..20 {
+            let mut cfg = parse_mihomo_yaml("proxy-groups: [{name: G, type: select, use: [b]}]").unwrap();
+            let proxy = |server: &str| serde_yaml::from_str::<ProxyConfig>(&format!(
+                "name: HK-01\ntype: socks5\nserver: {server}\nport: 8080")).unwrap();
+            let mut sets = HashMap::from([("b".into(), vec![proxy("192.0.2.2")]), ("a".into(), vec![proxy("192.0.2.1")])]);
+            let warnings = cfg.validate_policy_outbounds(&mut sets).unwrap();
+            assert_eq!(warnings, ["duplicate outbound name `HK-01` in proxy-provider `b`; kept the definition from proxy-provider `a`"]);
+            assert_eq!(cfg.proxies.len(), 1);
+            assert_eq!(cfg.proxies[0].server, "192.0.2.1");
+            assert_eq!(cfg.proxy_groups[0].proxies, ["HK-01"]);
+        }
+    }
 }
 
 #[cfg(test)]

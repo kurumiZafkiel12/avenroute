@@ -76,7 +76,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => EXAMPLE.to_owned(),
     };
 
-    let cfg = config::load_config(config_path.as_deref(), &source)?;
+    let mut cfg = config::load_config(config_path.as_deref(), &source)?;
     #[cfg(windows)]
     let tun_enabled = match env::var("AVENROUTE_TUN_ENABLE").as_deref() {
         Ok("1") => true,
@@ -100,7 +100,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Load providers (proxy-providers & rule-providers)
-    let providers = provider::load_all_providers(
+    let mut providers = provider::load_all_providers(
         &cfg.proxy_providers,
         &cfg.rule_providers,
         base_dir.as_deref(),
@@ -108,7 +108,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         check_only,
     )
     .await?;
-    let policy_warnings = cfg.validate_policy_outbounds(&providers.proxy_sets)?;
+    let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
     for warning in &policy_warnings {
         eprintln!("[warn] {warning}");
     }

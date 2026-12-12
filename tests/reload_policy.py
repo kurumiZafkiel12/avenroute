@@ -1,0 +1,84 @@
+"""Live controller checks on disposable loopback sockets. No external services."""
+import http.client
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def run(exe, root):
+    base = "mixed-port: 0\nexternal-controller: 127.0.0.1:0\n"
+    cfg = root / "main.yaml"
+    for key, octet in [("a", 1), ("b", 2)]:
+        (root / (key + ".yaml")).write_text(
+            f"proxies: [{{name: HK-01, type: socks5, server: 192.0.2.{octet}, port: 8080}}]\n")
+    a = "a: {type: file, path: a.yaml}"
+    b = "b: {type: file, path: b.yaml}"
+    def profile(providers):
+        return (base + "proxy-providers: {" + providers + "}\n"
+                "proxy-groups: [{name: G, type: select, proxies: [HK-01, DIRECT]}]\n"
+                "rules: ['DOMAIN,example.org,G', 'MATCH,DIRECT']\n")
+    both = profile(b + ", " + a)
+    cfg.write_text(both)
+    warnings = set()
+    for _ in range(20):
+        res = subprocess.run([exe, "--check", cfg], capture_output=True, timeout=5, check=True)
+        warnings.add(res.stderr)
+    assert warnings == {b"[warn] duplicate outbound name \x60HK-01\x60 in proxy-provider \x60b\x60; kept the definition from proxy-provider \x60a\x60\n"}, warnings
+    print("PASS deterministic duplicate 20/20")
+    proc = subprocess.Popen([exe, cfg], stdout=subprocess.PIPE, text=True)
+    try:
+        mixed = int(next(x for x in proc.stdout if x.startswith("MIXED ")).rsplit(":", 1)[1])
+        port = int(next(x for x in proc.stdout if x.startswith("API ")).rsplit(":", 1)[1])
+
+        def request(path="/configs", content=None, status=200):
+            con = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                if content is None:
+                    con.request("GET", path)
+                else:
+                    cfg.write_text(content)
+                    con.request("PUT", path, json.dumps({"path": str(cfg)}))
+                resp = con.getresponse()
+                data = resp.read()
+                assert resp.status == status, (resp.status, data)
+                return json.loads(data) if data else {}
+            finally:
+                con.close()
+
+        def node():
+            return request("/proxies")["proxies"]["HK-01"]["server"]
+
+        assert node() == "192.0.2.1"
+        for providers, n in [(b, 2), (a, 1), (b, 2)]:
+            request(content=profile(providers), status=204)
+            assert node() == f"192.0.2.{n}"
+            assert not request()["warnings"]
+        request(content=both, status=204)
+        assert node() == "192.0.2.1"
+        assert "duplicate outbound" in request()["warnings"][0]
+        msg = request(content="strict-routing: true\n" + both, status=400)
+        assert "strict routing" in msg["message"] and "duplicate" in msg["message"]
+        assert node() == "192.0.2.1"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(3)
+            with socket.create_connection(("127.0.0.1", mixed), timeout=3) as client:
+                target = f"127.0.0.1:{listener.getsockname()[1]}"
+                client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+                assert b"200" in client.recv(4096)
+                with listener.accept()[0] as peer:
+                    peer.settimeout(3)
+                    client.sendall(b"ok")
+                    assert peer.makefile("rb").read(2) == b"ok"
+        print("PASS profiles b/a/b isolated, duplicate a wins, reload 204/400 + old route forwards")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    run(sys.argv[1], Path(tmp))

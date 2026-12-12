@@ -395,14 +395,14 @@ async fn reload_router_from_path(
     work: &BlockingWork,
 ) -> io::Result<(Arc<Router>, String, Vec<String>)> {
     let previous = Arc::clone(&current);
-    let (cfg, path) = work.run(move || {
+    let (mut cfg, path) = work.run(move || {
         let source = read_bounded_text(&path, MAX_CONFIG_BYTES)?;
         let cfg = crate::config::load_config(Some(&path), &source)?;
         previous.outbounds().dns().validate_reload(&cfg.dns)?;
         Ok((cfg, path))
     }).await?;
     let base_dir = path.parent();
-    let providers = crate::provider::load_all_with_work(
+    let mut providers = crate::provider::load_all_with_work(
         &cfg.proxy_providers,
         &cfg.rule_providers,
         base_dir,
@@ -410,6 +410,8 @@ async fn reload_router_from_path(
         work,
     )
     .await?;
+    let policy_warnings = cfg.validate_policy_outbounds(&mut providers.proxy_sets)?;
+    cfg.warnings.extend(policy_warnings);
     // Reload replaces the routing policy, not the live adapter or OS routes.
     #[cfg(windows)]
     let cfg = if let Some(active) = &state.active_tun {
@@ -431,7 +433,6 @@ fn build_reload_router(
     blocked_local_ports: Vec<u16>,
     current: Arc<Router>,
 ) -> io::Result<(Arc<Router>, String, Vec<String>)> {
-    let policy_warnings = cfg.validate_policy_outbounds(&providers.proxy_sets)?;
     let dns = Arc::new(current.outbounds().dns().reconfigure(&cfg.dns, &providers.rule_sets, base_dir)?);
     let geoip = Arc::new(GeoIpDb::load(cfg.mmdb_path.as_deref(), base_dir));
     let global_target = if cfg
@@ -464,7 +465,6 @@ fn build_reload_router(
         cfg.strict_routing, sites,
     )?);
     let mut warnings = cfg.warnings;
-    warnings.extend(policy_warnings);
     warnings.extend(dns.warnings.clone());
     warnings.extend(providers.warnings);
     warnings.extend(outbounds.warnings.clone());
@@ -762,7 +762,7 @@ mod tests {
         let original = state.current_router();
         let request = reload_request(&path);
         let group = "{name: G, type: select, proxies: [DIRECT]}";
-        std::fs::write(&path, format!("proxy-groups: [{group},{group}]")).unwrap();
+        std::fs::write(&path, format!("strict-routing: true\nproxy-groups: [{group},{group}]")).unwrap();
         let reply = controller_request(&request, state.clone(), slot.clone()).await;
         assert!(reply.contains("400 Bad Request") && reply.contains("duplicate"), "{reply}");
         assert!(Arc::ptr_eq(&original, &state.current_router()));

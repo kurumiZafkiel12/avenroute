@@ -905,6 +905,7 @@ impl OutboundManager {
                 OutboundEntry::Proxy(cfg) => json!({
                     "name": name,
                     "type": cfg.proxy_type,
+                    "server": cfg.server,
                     "udp": cfg.udp.unwrap_or(false),
                     "history": delay_history,
                 }),
@@ -1008,7 +1009,7 @@ mod tests {
     fn strict_dialer_proxy_rejects_unsupported_tcp_chains() {
         for kind in ["socks", "socks5", "http", "https", "vmess", "hy2", "tuic", "wg"] {
             let err = chained_config(kind, ", udp: false")
-                .validate_policy_outbounds(&HashMap::new())
+                .validate_policy_outbounds(&mut HashMap::new())
                 .unwrap_err();
             assert!(err.to_string().contains("dialer-proxy"), "{kind}: {err}");
             assert!(err.to_string().contains("TCP"), "{kind}: {err}");
@@ -1019,7 +1020,7 @@ mod tests {
     fn strict_dialer_proxy_rejects_unsupported_udp_chains() {
         for kind in ["ss", "trojan", "vless"] {
             let err = chained_config(kind, ", udp: true")
-                .validate_policy_outbounds(&HashMap::new())
+                .validate_policy_outbounds(&mut HashMap::new())
                 .unwrap_err();
             assert!(err.to_string().contains("dialer-proxy"), "{kind}: {err}");
             assert!(err.to_string().contains("UDP"), "{kind}: {err}");
@@ -1030,7 +1031,7 @@ mod tests {
     fn strict_dialer_proxy_accepts_supported_chains() {
         for (kind, udp) in [("ss", ""), ("trojan", ", udp: false"), ("vless", ""), ("anytls", ", udp: true")] {
             chained_config(kind, udp)
-                .validate_policy_outbounds(&HashMap::new())
+                .validate_policy_outbounds(&mut HashMap::new())
                 .unwrap();
         }
     }
