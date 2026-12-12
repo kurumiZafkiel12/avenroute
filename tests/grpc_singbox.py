@@ -19,8 +19,8 @@ def port():
 
 
 @contextmanager
-def run(cmd, listen):
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
+def run(cmd, listen, stderr=None):
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr)
     try:
         for _ in range(150):
             if proc.poll() is not None:
@@ -38,7 +38,7 @@ def run(cmd, listen):
         proc.wait(timeout=5)
 
 
-def exercise(folder, tls):
+def exercise(folder, tls, failure=None, size=0):
     inbound = {"type": "vless", "listen": "127.0.0.1", "listen_port": port(),
                "users": [{"uuid": UUID}], "transport": {"type": "grpc", "service_name": "echo"}}
     if tls:
@@ -47,6 +47,8 @@ def exercise(folder, tls):
     server = folder/"server.json"
     server.write_text(json.dumps({"log": {"level": "error"}, "inbounds": [inbound],
                                   "outbounds": [{"type": "direct"}]}))
+    identity = UUID if failure != "auth" else "a" + UUID[1:]
+    service = "wrong" if failure == "service" else "echo"
     local = port()
     client = folder/"config.yaml"
     client.write_text(f"""mixed-port: {local}
@@ -55,16 +57,19 @@ proxies:
     type: vless
     server: 127.0.0.1
     port: {inbound['listen_port']}
-    uuid: {UUID}
+    uuid: {identity}
     network: grpc
-    grpc-opts: {{grpc-service-name: echo}}
+    grpc-opts: {{grpc-service-name: {service}}}
     tls: {str(tls).lower()}
     servername: localhost
     skip-cert-verify: true
     alpn: [h2]
 rules: ['MATCH,test']
 """)
-    with socket.socket() as target, run([sys.argv[2], "run", "-c", str(server)], inbound["listen_port"]), run([sys.argv[1], str(client)], local):
+    log = folder / "core.log"
+    with log.open("wb") as out, socket.socket() as target, run(
+            [sys.argv[2], "run", "-c", str(server)], inbound["listen_port"], subprocess.DEVNULL
+    ), run([sys.argv[1], str(client)], local, out):
         target.bind(("127.0.0.1", 0))
         target.listen()
         target.settimeout(5)
@@ -76,12 +81,34 @@ rules: ['MATCH,test']
                 assert b"200" in status, status
                 while stream.readline() not in (b"\r\n", b""):
                     pass
+                if failure:
+                    try:
+                        peer.sendall(b"ping")
+                        assert not stream.read(1)
+                    except ConnectionResetError:
+                        pass
+                    for _ in range(100):
+                        if failure in ("auth", "service") and b"[warn]" in log.read_bytes():
+                            break
+                        time.sleep(.01)
+                    return log.read_text(encoding="utf8")
                 peer.sendall(b"ping")
                 with closing(target.accept()[0]) as echo:
                     echo.settimeout(5)
                     assert echo.makefile("rb").read(4) == b"ping"
                     echo.sendall(b"pong")
+                    incoming = echo.makefile("rb")
                     assert stream.read(4) == b"pong"
+                    if size:
+                        chunk = bytes(range(256)) * 256
+                        started = time.perf_counter()
+                        for _ in range(size * 16):
+                            peer.sendall(chunk)
+                            assert incoming.read(len(chunk)) == chunk
+                            echo.sendall(chunk)
+                            assert stream.read(len(chunk)) == chunk
+                        print(f"PASS {size} MiB each way TLS={tls} {time.perf_counter()-started:.3f}s")
+    assert "[warn]" not in log.read_text(encoding="utf8")
 
 
 if __name__ == "__main__":
@@ -95,7 +122,11 @@ if __name__ == "__main__":
         failures = []
         for tls in (False, True):
             try:
-                exercise(Path(tmp), tls)
+                exercise(Path(tmp), tls, size=16)
+                if "--transfer-only" not in sys.argv:
+                    auth = exercise(Path(tmp), tls, "auth")
+                    assert "unauthenticated" in auth and "a" + UUID[1:] not in auth, auth
+                    print("PASS credential diagnostic", auth.splitlines()[0])
                 print("PASS VLESS gRPC TLS=%s bidirectional" % tls)
             except Exception as error:
                 failures.append(tls)

@@ -61,7 +61,7 @@ pub async fn wrap_grpc(
             response = response_fut => response,
         };
         let result = match result {
-            Ok(r) if r.status().is_success() => Ok(r.into_body()),
+            Ok(r) if r.status().is_success() => check_status(r.headers()).map(|_| r.into_body()),
             Ok(r) => Err(io::Error::new(io::ErrorKind::ConnectionRefused,
                 format!("gRPC upstream returned HTTP {}", r.status()))),
             Err(e) => Err(io::Error::other(format!("gRPC response error: {e}"))),
@@ -72,6 +72,8 @@ pub async fn wrap_grpc(
     Ok(Box::new(GrpcByteStream {
         send: send_stream,
         recv: ResponseState::Waiting(headers),
+        data_done: false,
+        eof: false,
         raw_in: BytesMut::new(),
         plain_out: Vec::new(),
         plain_pos: 0,
@@ -81,9 +83,43 @@ pub async fn wrap_grpc(
 struct GrpcByteStream {
     send: h2::SendStream<Bytes>,
     recv: ResponseState,
+    data_done: bool,
+    eof: bool,
     raw_in: BytesMut,
     plain_out: Vec<u8>,
     plain_pos: usize,
+}
+
+fn check_status(headers: &http::HeaderMap) -> io::Result<()> {
+    let Some(raw) = headers.get("grpc-status") else { return Ok(()) };
+    let code = raw.to_str().ok().and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid grpc-status"))?;
+    if code == 0 { return Ok(()); }
+    // Peer-controlled messages can contain line breaks or credentials. Decode only
+    // a bounded prefix and suppress messages that appear to carry identities.
+    let raw = headers.get("grpc-message").map(|h| h.as_bytes()).unwrap_or_default();
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    while i < raw.len() && bytes.len() < 192 {
+        if raw[i] == b'%' && i + 2 < raw.len()
+            && let Ok(hex) = std::str::from_utf8(&raw[i+1..i+3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16) {
+            bytes.push(byte);
+            i += 3;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    let message = String::from_utf8_lossy(&bytes).replace(char::is_control, " ");
+    let lower = message.to_ascii_lowercase();
+    let detail = if ["uuid", "token", "password", "://", "authorization"].iter().any(|s| lower.contains(s)) {
+        "[redacted]"
+    } else { message.trim() };
+    let reason = if code == 16 { "unauthenticated " } else { "" };
+    let msg = format!("gRPC upstream status {code}: {reason}{detail}");
+    eprintln!("[warn] {msg}");
+    Err(io::Error::new(if code == 16 { io::ErrorKind::PermissionDenied } else { io::ErrorKind::Other }, msg))
 }
 
 enum ResponseState {
@@ -232,10 +268,21 @@ impl AsyncRead for GrpcByteStream {
                 Ok(None) => {}
             }
 
+            if this.eof { return Poll::Ready(Ok(())); }
             let recv = std::task::ready!(this.recv.poll_headers(Some(cx)))?;
+            if this.data_done {
+                let trailers = std::task::ready!(recv.poll_trailers(cx)).map_err(io::Error::other)?;
+                if let Some(fields) = trailers && let Err(err) = check_status(&fields) {
+                    let result = io::Error::new(err.kind(), err.to_string());
+                    this.recv = ResponseState::Failed(err);
+                    return Poll::Ready(Err(result));
+                }
+                this.eof = true;
+                return Poll::Ready(Ok(()));
+            }
             match recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(None) => { this.data_done = true; continue; }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(io::Error::other(e)));
                 }
@@ -323,6 +370,42 @@ mod tests {
             drop(stream);
             peer.await.unwrap();
         }).await.unwrap();
+    }
+
+    async fn response_result(http_status: u16, status: Option<&'static str>) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        let (client, server) = tokio::io::duplex(65536);
+        let peer = tokio::spawn(async move {
+            let mut session = h2::server::handshake(server).await.unwrap();
+            let (_req, mut respond) = session.accept().await.unwrap().unwrap();
+            let response = http::Response::builder().status(http_status).body(()).unwrap();
+            let mut send = respond.send_response(response, status.is_none()).unwrap();
+            if let Some(value) = status {
+                let mut fields = http::HeaderMap::new();
+                fields.insert("grpc-status", value.parse().unwrap());
+                fields.insert("grpc-message", "test%20message".parse().unwrap());
+                send.send_trailers(fields).unwrap();
+            }
+            while session.accept().await.is_some() {}
+        });
+        let mut stream = wrap_grpc(Box::new(client), "localhost", "echo").await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut [0;1])).await.unwrap();
+        drop(stream);
+        peer.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn grpc_trailers_ok_or_absent_are_eof() {
+        assert_eq!(response_result(200, Some("0")).await.unwrap(), 0);
+        assert_eq!(response_result(200, None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn grpc_trailers_auth_failure_is_an_error() {
+        let err = response_result(200, Some("16")).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("gRPC upstream status 16: unauthenticated test message"));
     }
 
     #[test]

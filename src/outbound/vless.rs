@@ -23,12 +23,14 @@ enum VlessReadState {
 pub(super) struct VlessStream<S> {
     pub(super) inner: S,
     read_state: VlessReadState,
+    grpc: bool,
 }
 
 impl<S> VlessStream<S> {
     fn new(inner: S) -> Self {
         Self {
             inner,
+            grpc: false,
             read_state: VlessReadState::Header {
                 buf: [0u8; 2],
                 pos: 0,
@@ -58,6 +60,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for VlessStream<S> {
                             Poll::Ready(Ok(())) => {
                                 let n = rb.filled().len();
                                 if n == 0 {
+                                    if this.grpc {
+                                        let reason = "VLESS/gRPC ended before response header; possibly unauthenticated, check UUID and service name";
+                                        eprintln!("[warn] {reason}");
+                                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, reason)));
+                                    }
                                     return Poll::Ready(Ok(()));
                                 }
                                 *pos += n;
@@ -186,10 +193,13 @@ pub(super) async fn connect_vless_over(
         .await?;
     }
 
+    let grpc = matches!(transport, Transport::Grpc(_));
     stream = transport.wrap(stream, server_name).await?;
     stream.write_all(&req).await?;
     stream.flush().await?;
-    Ok(Box::new(VlessStream::new(stream)))
+    let mut stream = VlessStream::new(stream);
+    stream.grpc = grpc;
+    Ok(Box::new(stream))
 }
 
 pub(super) async fn connect_vision_mux(
