@@ -877,7 +877,7 @@ impl AppConfig {
             warnings.push(message);
             Ok(())
         };
-        let known = |name: &str| names.contains_key(name) || name == "PASS"
+        let known = |name: &str| names.contains_key(name) || name.eq_ignore_ascii_case("PASS")
             || name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT");
         for proxy in &self.proxies {
             if self.strict_routing && (proxy.server.trim().is_empty() || proxy.port == 0) {

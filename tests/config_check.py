@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
                          ("dialer","proxies: ["+node[:-1]+", dialer-proxy: ghost}]")]:
         check(kind+" missing",base+record,True,"ghost")
         check(kind+" strict",base+"strict-routing: true\n"+record,False,"ghost")
+    check("builtin aliases", base+"strict-routing: true\nproxy-groups: [{name: G, type: select, proxies: [pass, ReJeCt, direct]}]\nrules: ['MATCH,pAsS']", True)
     check("forward reference",base+"proxy-groups: [{name: A, type: select, proxies: [edge]},"+group+"]",True)
     check("TOML",'socks5 = "127.0.0.1:1080"\nhttp_connect = "127.0.0.1:8080"\ndefault_action = "direct"\n',True,suffix=".toml")
     check("JSON",'{"inbounds":[{"type":"mixed","listen_port":0}]}',True,suffix=".json")

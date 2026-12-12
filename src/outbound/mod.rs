@@ -369,6 +369,8 @@ impl OutboundManager {
                 self.entries.get("DIRECT")
             } else if name.eq_ignore_ascii_case("REJECT") {
                 self.entries.get("REJECT")
+            } else if name.eq_ignore_ascii_case("PASS") {
+                self.entries.get("PASS")
             } else {
                 None
             }
