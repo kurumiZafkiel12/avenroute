@@ -56,8 +56,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             );
             return Ok(());
         }
-        [flag, path] if matches!(flag.as_str(), "-f" | "--config" | "--check") => Some(PathBuf::from(path)),
-        [path] if !check_only => Some(PathBuf::from(path)),
+        [flag, path] if !path.starts_with('-') && matches!(flag.as_str(), "-f" | "--config" | "--check") => Some(PathBuf::from(path)),
+        [path] if !path.starts_with('-') => Some(PathBuf::from(path)),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

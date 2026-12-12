@@ -29,6 +29,11 @@ with tempfile.TemporaryDirectory() as d, socket.socket() as busy:
             assert p.stdout.startswith("OK "),p.stdout
         print("PASS",case)
 
+    for args in [["-f", "--check"], ["--check", "--version"], ["--unknown"]]:
+        result = subprocess.run([sys.argv[1], *args], capture_output=True, timeout=5)
+        assert result.returncode and b"usage:" in result.stderr and b"NotFound" not in result.stderr
+    print("PASS flag is not a filename")
+
     check("busy ports are not bound",base,True)
     check("empty","",False,"no inbound")
     check("empty mapping","{}",False,"no inbound")
